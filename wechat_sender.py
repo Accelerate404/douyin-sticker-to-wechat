@@ -195,11 +195,11 @@ def _sleep_interruptible(seconds: float, cancel_event: threading.Event | None) -
 
 def send_stickers_to_wechat(
     paths: list[Path],
-    skip_hashes: set[str] | None = None,
     send_delay: float = config.WECHAT_SEND_DELAY,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[str], None] | None = None,
     on_progress_pct: Callable[[int, int], None] | None = None,
+    on_countdown: Callable[[int], None] | None = None,
     on_sent: Callable[[Path], None] | None = None,
 ) -> int:
     """
@@ -212,24 +212,6 @@ def send_stickers_to_wechat(
         emit("没有可发送的有效表情文件")
         return 0
 
-    skipped = 0
-    if skip_hashes:
-        filtered: list[Path] = []
-        for p in valid_paths:
-            key = p.stem.removeprefix("wx_")
-            if key in skip_hashes:
-                skipped += 1
-            else:
-                filtered.append(p)
-        valid_paths = filtered
-
-    if skipped:
-        emit(f"已跳过历史已发送表情 {skipped} 个，待发送 {len(valid_paths)} 个")
-
-    if not valid_paths:
-        emit("所有表情都已发送过，无需重复发送")
-        return 0
-
     hwnd = find_wechat_window()
     if not hwnd:
         raise RuntimeError(
@@ -237,12 +219,16 @@ def send_stickers_to_wechat(
         )
 
     focus_wechat_window(hwnd)
-    emit("已聚焦电脑版微信！请确保已打开目标聊天窗口（建议用「文件传输助手」），3 秒后开始发送...")
+    emit("已聚焦电脑版微信，请确认当前停在目标聊天窗口（推荐「文件传输助手」）")
     emit("提示：发送期间可随时点击「停止」按钮或按键盘 ESC 键立即中断")
 
-    if _sleep_interruptible(3.0, cancel_event):
-        emit("发送已取消")
-        return 0
+    for remaining in (3, 2, 1):
+        if on_countdown:
+            on_countdown(remaining)
+        emit(f"倒计时 {remaining} 秒后开始发送，请勿操作鼠标和键盘")
+        if _sleep_interruptible(1.0, cancel_event):
+            emit("发送已取消")
+            return 0
 
     total = len(valid_paths)
     sent_count = 0

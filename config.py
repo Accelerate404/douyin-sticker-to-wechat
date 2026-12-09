@@ -14,6 +14,10 @@ PROJECT_DIR = APP_DIR
 STICKER_DIR = PROJECT_DIR / "downloaded_stickers"
 STICKER_DIR.mkdir(exist_ok=True)
 
+# 候选表情预览图缓存目录（仅用于界面勾选预览，不计入已抓取历史）
+PREVIEW_DIR = PROJECT_DIR / "preview_cache"
+PREVIEW_DIR.mkdir(exist_ok=True)
+
 # 转换压缩后的微信表情包输出目录
 CONVERTED_DIR = PROJECT_DIR / "converted_stickers"
 CONVERTED_DIR.mkdir(exist_ok=True)
@@ -38,6 +42,9 @@ LOGIN_TIMEOUT = 120
 
 # 抓取默认上限（0 表示不限制）
 DEFAULT_SCRAPE_LIMIT = 0
+
+# 表情图片下载并发数
+DOWNLOAD_CONCURRENCY = 24
 
 # 微信自定义表情上限(每个表情包专辑)
 WECHAT_STICKER_LIMIT = 999
