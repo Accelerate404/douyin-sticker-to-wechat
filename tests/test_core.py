@@ -1,5 +1,5 @@
 """
-核心模块自动化单元测试（覆盖历史记录、数量上限与跳过、下载尺寸门禁、动静 GIF 转换、电脑微信 Win32 发送逻辑）
+核心模块自动化单元测试（覆盖历史记录、数量上限、下载尺寸门禁、动静 GIF 转换、电脑微信 Win32 发送逻辑）
 """
 import asyncio
 import hashlib
@@ -100,14 +100,14 @@ class TestScraperFilteringLimitsAndGuards(unittest.TestCase):
         with (
             patch.object(scraper, "_get_active_douyin_page", new=AsyncMock(return_value=scraper._page)),
             patch.object(scraper, "_is_logged_in", new=AsyncMock(return_value=True)),
-            patch.object(scraper, "_extract_with_scroll", new=AsyncMock(return_value=([], {}, 0, False))),
+            patch.object(scraper, "_extract_loaded_stickers", new=AsyncMock(return_value=([], {}, False))),
         ):
             urls = asyncio.run(scraper.scrape_from_chat_panel())
 
         self.assertEqual(urls, [])
         self.assertFalse(scraper.last_panel_detected)
 
-    def test_scrape_limit_and_skip_hashes(self):
+    def test_scrape_limit(self):
         scraper = DouyinStickerScraper(on_progress=lambda _: None)
         scraper._page = MagicMock()
         scraper._page.url = "https://www.douyin.com/"
@@ -116,18 +116,16 @@ class TestScraperFilteringLimitsAndGuards(unittest.TestCase):
         u2 = "https://p9-im-emoticon.byteimg.com/s2.webp"
         u3 = "https://p9-im-emoticon.byteimg.com/s3.webp"
         u4 = "https://p9-im-emoticon.byteimg.com/s4.webp"
-        h1 = DouyinStickerScraper._url_hash(u1)
 
         with (
             patch.object(scraper, "_get_active_douyin_page", new=AsyncMock(return_value=scraper._page)),
             patch.object(scraper, "_is_logged_in", new=AsyncMock(return_value=True)),
             patch.object(scraper, "_extract_sticker_urls", new=AsyncMock(return_value=([u1, u2, u3, u4], {"method": "known_panel"}))),
-            patch.object(scraper, "_scroll_panel_step", new=AsyncMock(return_value=False)),
         ):
-            urls = asyncio.run(scraper.scrape_from_chat_panel(max_count=2, skip_hashes={h1}))
+            urls = asyncio.run(scraper.scrape_from_chat_panel(max_count=2))
 
         self.assertTrue(scraper.last_panel_detected)
-        self.assertEqual(urls, [u2, u3])
+        self.assertEqual(urls, [u1, u2])
 
     def test_mirror_signature_dedup_and_no_unrelated_network_merge(self):
         m1 = "https://p3-im-emoticon.byteimg.com/tos-cn-i-abc/id1~tplv-resize:100:100.webp?x-signature=AAA"
@@ -156,7 +154,6 @@ class TestScraperFilteringLimitsAndGuards(unittest.TestCase):
             patch.object(scraper, "_get_active_douyin_page", new=AsyncMock(return_value=scraper._page)),
             patch.object(scraper, "_is_logged_in", new=AsyncMock(return_value=True)),
             patch.object(scraper, "_extract_sticker_urls", new=AsyncMock(return_value=([m1, m3], {"method": "known_panel"}))),
-            patch.object(scraper, "_scroll_panel_step", new=AsyncMock(return_value=False)),
         ):
             urls = asyncio.run(scraper.scrape_from_chat_panel())
 
@@ -314,7 +311,7 @@ class TestWeChatSender(unittest.TestCase):
             decoded = raw[20:-4].decode("utf-16-le")
             self.assertEqual(decoded, str(p.resolve()))
 
-    def test_send_skip_sent_and_cancel(self):
+    def test_send_all_and_cancel(self):
         with tempfile.TemporaryDirectory() as tmp:
             f1 = Path(tmp) / "wx_hash1.gif"
             f2 = Path(tmp) / "wx_hash2.gif"
@@ -335,16 +332,15 @@ class TestWeChatSender(unittest.TestCase):
             ):
                 count = wechat_sender.send_stickers_to_wechat(
                     [f1, f2, f3],
-                    skip_hashes={"hash1"},
                     send_delay=0.0,
                     cancel_event=cancel_ev,
                     on_progress=lambda _: None,
                     on_sent=lambda p: sent_recorded.append(p.stem),
                 )
 
-            self.assertEqual(count, 2)
-            self.assertEqual(mock_clip.call_count, 2)
-            self.assertEqual(sent_recorded, ["wx_hash2", "wx_hash3"])
+            self.assertEqual(count, 3)
+            self.assertEqual(mock_clip.call_count, 3)
+            self.assertEqual(sent_recorded, ["wx_hash1", "wx_hash2", "wx_hash3"])
 
             # 测试取消立即生效
             cancel_ev.set()

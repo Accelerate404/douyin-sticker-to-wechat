@@ -266,9 +266,8 @@ class DouyinStickerScraper:
     async def scrape_from_chat_panel(
         self,
         max_count: int = 0,
-        skip_hashes: set[str] | None = None,
     ) -> list[str]:
-        """抓取流程：检查登录 → 校验表情面板打开 → 按上限增量抓取（自动跳过历史已抓）"""
+        """抓取流程：检查登录 → 校验表情面板打开 → 按上限收集已加载表情"""
         self.sticker_urls = []
         self.sticker_paths = []
         self.last_panel_detected = False
@@ -303,9 +302,8 @@ class DouyinStickerScraper:
             self._emit("抓取已停止")
             return []
 
-        dom_urls, _debug_info, skipped_count, panel_detected = await self._extract_with_scroll(
+        dom_urls, _debug_info, panel_detected = await self._extract_loaded_stickers(
             max_count=max_count,
-            skip_hashes=skip_hashes,
         )
         if self._cancelled:
             self._emit("抓取已停止")
@@ -315,9 +313,11 @@ class DouyinStickerScraper:
         if not panel_detected:
             self._emit("========================================")
             self._emit("未检测到打开的表情面板！请先在抖音中完成以下操作：")
-            self._emit("  1. 打开任意聊天窗口（或私信）")
-            self._emit("  2. 点击输入框旁的表情按钮 → 切换到红心/收藏标签")
-            self._emit("  3. 看到表情包后，再次点击「开始抓取」")
+            self._emit("  1. 点进「消息」，打开任意一个对话")
+            self._emit("  2. 点输入框旁的表情按钮")
+            self._emit("  3. 切换到「收藏 / 红心」表情页")
+            self._emit("  4. 在表情面板里上下滑动，把表情全部加载出来")
+            self._emit("  5. 回到本程序点击「开始抓取」")
             self._emit("========================================")
             self._emit("（如确认已打开仍无法识别，可点击「页面诊断」保存 page_dump.json）")
             return []
@@ -338,29 +338,18 @@ class DouyinStickerScraper:
                 best_u = net_u
                 upgraded += 1
 
-            if skip_hashes and self._url_hash(best_u) in skip_hashes:
-                skipped_count += 1
-                continue
-
             merged.append(best_u)
             if max_count > 0 and len(merged) >= max_count:
                 break
 
         if not merged:
-            if skipped_count > 0:
-                self._emit(
-                    f"当前面板中的表情包均已抓取过（已跳过 {skipped_count} 个），"
-                    "如需重新抓取请取消勾选「跳过已抓取/已发送」"
-                )
-            else:
-                self._emit("当前表情面板中未发现新的表情包")
+            self._emit("当前表情面板中未发现表情包")
             return []
 
         self.sticker_urls = merged
-        skip_msg = f"，跳过已抓取 {skipped_count} 个" if skipped_count else ""
         limit_msg = f"（上限 {max_count}）" if max_count > 0 else ""
         upgrade_msg = f"，高清升级 {upgraded} 个" if upgraded else ""
-        self._emit(f"共发现 {len(merged)} 个不重复新表情包{limit_msg}{skip_msg}{upgrade_msg}")
+        self._emit(f"共发现 {len(merged)} 个不重复表情包{limit_msg}{upgrade_msg}")
         return self.sticker_urls
 
     async def _is_logged_in(self, page: Page) -> bool:
@@ -542,94 +531,37 @@ class DouyinStickerScraper:
             self._emit(f"诊断出错: {e}")
             return {}
 
-    async def _scroll_panel_step(self) -> bool:
-        """优先滚动已识别的表情面板容器，避免误滚聊天记录或视频页"""
-        if not self._page:
-            return False
-        try:
-            return await self._page.evaluate('''() => {
-                const candidates = [];
-                const tagged = document.querySelector('[data-sticker-panel="1"]');
-                if (tagged) {
-                    candidates.push(tagged);
-                    for (const child of tagged.querySelectorAll('div')) {
-                        if (child.scrollHeight > child.clientHeight + 20) {
-                            candidates.push(child);
-                        }
-                    }
-                } else {
-                    for (const sel of ['.XN0vSEQ6', '.rLB0rrZO', '.l6PWGWJH']) {
-                        const el = document.querySelector(sel);
-                        if (el) candidates.push(el);
-                    }
-                }
-                for (const el of candidates) {
-                    const prev = el.scrollTop;
-                    const maxScroll = el.scrollHeight - el.clientHeight;
-                    if (maxScroll > 10 && prev < maxScroll - 2) {
-                        el.scrollTop = Math.min(maxScroll, prev + Math.max(160, Math.floor(el.clientHeight * 0.8)));
-                        return el.scrollTop > prev;
-                    }
-                }
-                return false;
-            }''')
-        except Exception:
-            return False
-
-    async def _extract_with_scroll(
+    async def _extract_loaded_stickers(
         self,
         max_count: int = 0,
-        skip_hashes: set[str] | None = None,
-    ) -> tuple[list[str], dict, int, bool]:
-        """自动滚动表情面板并按上限收集去重后的新表情 URL，返回 (urls, debug_info, skipped_count, panel_detected)"""
+    ) -> tuple[list[str], dict, bool]:
+        """收集当前页面已加载的表情 URL（面板需先手动滑完），返回 (urls, debug_info, panel_detected)"""
         collected: list[str] = []
         seen_keys: set[str] = set()
-        last_debug: dict = {}
-        skipped_count = 0
-        panel_detected = False
 
-        for step in range(15):
-            if self._cancelled:
-                break
-            urls, debug_info = await self._extract_sticker_urls(quiet=(step > 0))
-            if debug_info:
-                last_debug = debug_info
-            if urls is None:
-                break
-            if len(urls) > 0:
-                panel_detected = True
-            for u in urls:
-                dedup_key = self._sticker_dedup_key(u)
-                if dedup_key in seen_keys:
-                    continue
-                seen_keys.add(dedup_key)
-                if skip_hashes and self._url_hash(u) in skip_hashes:
-                    skipped_count += 1
-                    continue
-                collected.append(u)
-                if max_count > 0 and len(collected) >= max_count:
-                    break
+        if self._cancelled:
+            return collected, {}, False
 
+        urls, debug_info = await self._extract_sticker_urls()
+        if urls is None:
+            return collected, debug_info, False
+
+        for u in urls:
+            dedup_key = self._sticker_dedup_key(u)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            collected.append(u)
             if max_count > 0 and len(collected) >= max_count:
                 break
 
-            moved = await self._scroll_panel_step()
-            if not moved or self._cancelled:
-                break
-            await asyncio.sleep(0.4)
+        return collected, debug_info, bool(urls)
 
-        return collected, last_debug, skipped_count, panel_detected
-
-    async def _extract_sticker_urls(self, quiet: bool = False) -> tuple[list[str] | None, dict]:
+    async def _extract_sticker_urls(self) -> tuple[list[str] | None, dict]:
         """从页面严格提取表情包面板内的 URL，返回 (urls, debug_info)"""
         try:
             result = await self._page.evaluate('''() => {
                 var KNOWN_PANELS = ['.l6PWGWJH', '.rLB0rrZO', '.XN0vSEQ6'];
-
-                var oldTagged = document.querySelectorAll('[data-sticker-panel]');
-                for (var t = 0; t < oldTagged.length; t++) {
-                    oldTagged[t].removeAttribute('data-sticker-panel');
-                }
 
                 function isCircularAvatar(img, ir) {
                     if (!ir || ir.width <= 0 || ir.height <= 0) return false;
@@ -657,6 +589,24 @@ class DouyinStickerScraper:
                         list.push({ src: src, w: nw, h: nh, rw: Math.round(ir.width), rh: Math.round(ir.height) });
                     }
                     return list;
+                }
+
+                // 快路径：上一轮已标记的面板仍然有效时直接复用，跳过全页 div 扫描
+                var cachedPanel = document.querySelector('[data-sticker-panel="1"]');
+                if (cachedPanel) {
+                    var cachedRect = cachedPanel.getBoundingClientRect();
+                    if (cachedRect.width >= 150 && cachedRect.width <= 750 &&
+                        cachedRect.height >= 150 && cachedRect.height <= 750) {
+                        var cachedList = collectPanelImgs(cachedPanel);
+                        if (cachedList.length >= 3) {
+                            return {
+                                urls: cachedList,
+                                method: 'cached_panel',
+                                imgCount: cachedList.length
+                            };
+                        }
+                    }
+                    cachedPanel.removeAttribute('data-sticker-panel');
                 }
 
                 for (var i = 0; i < KNOWN_PANELS.length; i++) {
@@ -795,6 +745,7 @@ class DouyinStickerScraper:
                 return None, {}
 
             urls: list[str] = []
+            seen_keys: set[str] = set()
             debug_info = {"method": result.get("method")}
 
             for item in result.get("urls", []):
@@ -810,13 +761,14 @@ class DouyinStickerScraper:
                     continue
 
                 normalized = self._normalize_url(src)
-                if all(self._sticker_dedup_key(normalized) != self._sticker_dedup_key(u) for u in urls):
+                key = self._sticker_dedup_key(normalized)
+                if key not in seen_keys:
+                    seen_keys.add(key)
                     urls.append(normalized)
 
-            if not quiet:
-                self._emit(
-                    f"检测方法: {result.get('method')}, 候选图片: {len(result.get('urls', []))}, 过滤后: {len(urls)}"
-                )
+            self._emit(
+                f"检测方法: {result.get('method')}, 候选图片: {len(result.get('urls', []))}, 过滤后: {len(urls)}"
+            )
             return urls, debug_info
 
         except Exception as e:
@@ -831,19 +783,85 @@ class DouyinStickerScraper:
                 return candidate
         return None
 
+    @staticmethod
+    def _find_cached_preview(url_hash: str) -> Path | None:
+        """查找预览缓存中是否已有同哈希表情图片"""
+        for candidate in config.PREVIEW_DIR.glob(f"{url_hash}.*"):
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+        return None
+
+    async def fetch_previews(
+        self,
+        urls: list[str],
+        on_progress_pct: Callable[[int, int], None] | None = None,
+    ) -> dict[str, Path]:
+        """为候选表情准备预览图（优先复用本地已下载文件），返回 {url: 预览文件路径}"""
+        if not urls:
+            return {}
+
+        config.PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+        total = len(urls)
+        self._emit(f"正在加载 {total} 个候选表情预览...")
+        previews: dict[str, Path] = {}
+        sem = asyncio.Semaphore(config.DOWNLOAD_CONCURRENCY)
+        completed = 0
+
+        async with httpx.AsyncClient(
+            headers=config.HEADERS,
+            follow_redirects=True,
+            timeout=30,
+        ) as client:
+            async def fetch_one(url: str):
+                nonlocal completed
+                if self._cancelled:
+                    return
+                url_hash = self._url_hash(url)
+                known = self._find_existing_sticker(url_hash) or self._find_cached_preview(url_hash)
+                if known is not None:
+                    previews[url] = known
+                else:
+                    async with sem:
+                        if self._cancelled:
+                            return
+                        try:
+                            resp = await client.get(url)
+                            if resp.status_code == 200 and resp.content:
+                                ext = _detect_image_ext(resp.content, url, dict(resp.headers))
+                                path = config.PREVIEW_DIR / f"{url_hash}{ext}"
+                                path.write_bytes(resp.content)
+                                previews[url] = path
+                            else:
+                                self._emit(f"预览下载失败 [{resp.status_code}]: {url[:60]}")
+                        except Exception as e:
+                            self._emit(f"预览下载出错: {e}")
+                completed += 1
+                if on_progress_pct:
+                    on_progress_pct(completed, total)
+
+            await asyncio.gather(*(fetch_one(u) for u in urls))
+
+        if self._cancelled:
+            self._emit(f"预览加载已停止（已完成 {len(previews)}/{total}）")
+        else:
+            self._emit(f"预览加载完成：{len(previews)}/{total}")
+        return previews
+
     async def download_stickers(
         self,
+        urls: list[str] | None = None,
         on_progress_pct: Callable[[int, int], None] | None = None,
     ) -> list[Path]:
         """并发下载表情包（稳定哈希去重、跳过已下载、图片内容 MD5 去重、校验尺寸）"""
-        if not self.sticker_urls:
+        target_urls = list(urls) if urls is not None else list(self.sticker_urls)
+        if not target_urls:
             return []
 
-        total = len(self.sticker_urls)
-        self._emit(f"开始下载 {total} 个表情包（并发 8 线程）...")
+        total = len(target_urls)
+        self._emit(f"开始下载 {total} 个表情包（并发 {config.DOWNLOAD_CONCURRENCY}）...")
         self.sticker_paths = []
 
-        sem = asyncio.Semaphore(8)
+        sem = asyncio.Semaphore(config.DOWNLOAD_CONCURRENCY)
         results: dict[int, Path] = {}
         seen_content_md5: set[str] = set()
         completed = 0
@@ -883,50 +901,67 @@ class DouyinStickerScraper:
                         on_progress_pct(completed, total)
                     return
 
-                async with sem:
-                    if self._cancelled:
-                        return
+                data: bytes | None = None
+                cached = self._find_cached_preview(url_hash)
+                if cached is not None:
                     try:
-                        resp = await client.get(url)
+                        data = cached.read_bytes()
+                    except OSError:
+                        data = None
+
+                if data is None:
+                    async with sem:
                         if self._cancelled:
                             return
-                        if resp.status_code == 200 and resp.content:
-                            # 尺寸门禁：写入磁盘前校验图片分辨率，绝不保存 4K 视频封面
-                            try:
-                                with Image.open(io.BytesIO(resp.content)) as im:
-                                    w, h = im.size
-                                if max(w, h) > 1200 or min(w, h) < 24:
-                                    rejected_big += 1
-                                    logger.info(f"跳过非表情尺寸图片 ({w}x{h}): {url[:80]}")
-                                    return
-                            except Exception:
+                        try:
+                            resp = await client.get(url)
+                            if self._cancelled:
                                 return
+                            if resp.status_code == 200 and resp.content:
+                                data = resp.content
+                            else:
+                                self._emit(f"下载失败 [{resp.status_code}]: {url[:60]}")
+                        except Exception as e:
+                            self._emit(f"下载出错: {e}")
+                        finally:
+                            completed += 1
+                            if completed % 10 == 0 or completed == total:
+                                self._emit(f"下载进度: {completed}/{total}")
+                            if on_progress_pct:
+                                on_progress_pct(completed, total)
+                    if data is None:
+                        return
+                else:
+                    completed += 1
+                    if on_progress_pct:
+                        on_progress_pct(completed, total)
 
-                            # 图片字节内容 MD5 去重，防止同图不同 URL 重复保存
-                            content_md5 = hashlib.md5(resp.content).hexdigest()
-                            if content_md5 in seen_content_md5:
-                                dup_content += 1
-                                return
-                            seen_content_md5.add(content_md5)
+                # 尺寸门禁：写入磁盘前校验图片分辨率，绝不保存 4K 视频封面
+                try:
+                    with Image.open(io.BytesIO(data)) as im:
+                        w, h = im.size
+                    if max(w, h) > 1200 or min(w, h) < 24:
+                        rejected_big += 1
+                        logger.info(f"跳过非表情尺寸图片 ({w}x{h}): {url[:80]}")
+                        return
+                except Exception:
+                    return
 
-                            ext = _detect_image_ext(resp.content, url, dict(resp.headers))
-                            name = f"{url_hash}{ext}"
-                            path = config.STICKER_DIR / name
-                            path.write_bytes(resp.content)
-                            results[idx] = path
-                            self.on_sticker_found(url, path)
-                        else:
-                            self._emit(f"下载失败 [{resp.status_code}]: {url[:60]}")
-                    except Exception as e:
-                        self._emit(f"下载出错: {e}")
-                    finally:
-                        completed += 1
-                        if completed % 10 == 0 or completed == total:
-                            self._emit(f"下载进度: {completed}/{total}")
-                        if on_progress_pct:
-                            on_progress_pct(completed, total)
+                # 图片字节内容 MD5 去重，防止同图不同 URL 重复保存
+                content_md5 = hashlib.md5(data).hexdigest()
+                if content_md5 in seen_content_md5:
+                    dup_content += 1
+                    return
+                seen_content_md5.add(content_md5)
 
-            await asyncio.gather(*(fetch_one(i, u) for i, u in enumerate(self.sticker_urls)))
+                ext = _detect_image_ext(data, url, {})
+                name = f"{url_hash}{ext}"
+                path = config.STICKER_DIR / name
+                path.write_bytes(data)
+                results[idx] = path
+                self.on_sticker_found(url, path)
+
+            await asyncio.gather(*(fetch_one(i, u) for i, u in enumerate(target_urls)))
 
         self.sticker_paths = [results[i] for i in sorted(results)]
         if self.sticker_paths:
