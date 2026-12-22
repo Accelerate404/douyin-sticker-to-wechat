@@ -125,10 +125,17 @@ python build.py
 ├── build.py                      # PyInstaller 一键打包脚本
 ├── .github/workflows/release.yml # GitHub Actions 自动打包发布工作流
 ├── requirements.txt              # Python 依赖（playwright, httpx, Pillow）
-├── LICENSE                       # MIT 开源协议
+├── LICENSE                       # MITNC-1.0 许可证（MIT + NO CLAUDE）
 ├── downloaded_stickers/          # 下载的原始表情包（运行时生成）
 ├── preview_cache/                # 候选表情预览图缓存（运行时生成）
 ├── converted_stickers/           # 转换优化后的 GIF 成品（运行时生成）
 ├── sticker_history.json          # 已抓取/已发送哈希记录（运行时生成）
 └── edge_profile/                 # 独立 Edge 登录状态目录（运行时生成）
 ```
+
+## 许可证
+
+[MITNC-1.0](LICENSE)（MIT + NO CLAUDE License）© 2026 Accelerate404
+
+该许可证基于 MIT 条款，但将 Anthropic, PBC 及其关联方排除在授权范围之外；
+完整条款见 [LICENSE](LICENSE)。
