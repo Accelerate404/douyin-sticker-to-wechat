@@ -25,10 +25,6 @@ def build():
         "--windowed",
         "--name",
         "DouyinStickerToWeChat",
-        "--collect-data",
-        "playwright",
-        "--hidden-import",
-        "playwright.async_api",
         str(ROOT / "main.py"),
     ]
     print("Building EXE:", " ".join(cmd), flush=True)

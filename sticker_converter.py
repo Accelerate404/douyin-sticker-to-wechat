@@ -1,10 +1,13 @@
 """
 表情包格式转换与压缩模块
-- 真实内容识别（不依赖文件扩展名，修复伪装扩展名导致的解码问题）
-- 静态图保存为高清 PNG / JPG（保留透明通道，避免强转 256 色 GIF 变糊）
-- 动图采用全局调色板 + 无复合掉帧的渐进压缩阶梯，优先保帧率与清晰度
+- 魔数探针 + seek(1) 快速校验缓存，合规 GIF 零编码直通
+- FASTOCTREE 缩略马赛克全局调色板 + 单次量化 + 预测抽帧直跳
+- 全部探测编码在内存完成，达标后原子落盘，取消绝不残留坏文件
 """
+import io
 import logging
+import os
+import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -21,312 +24,261 @@ DEFAULT_MAX_DIM = config.PRESET_HD["max_dim"]
 MAX_INITIAL_FRAMES = 80
 
 
-def _has_meaningful_alpha(img: Image.Image) -> bool:
-    """检查图像是否包含实际使用的透明像素"""
-    if img.mode in ("RGBA", "LA", "PA"):
-        alpha = img.getchannel("A")
-        return alpha.getextrema()[0] < 250
-    if img.mode == "P" and "transparency" in img.info:
-        rgba = img.convert("RGBA")
-        return rgba.getchannel("A").getextrema()[0] < 250
-    return False
+def _atomic_copy(src: Path, dst: Path) -> None:
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    shutil.copy2(src, tmp)
+    try:
+        tmp.replace(dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
-def _frames_have_alpha(frames: list[Image.Image]) -> bool:
-    """抽样检查动图帧是否包含透明通道"""
+def _probe_gif_cached(path: Path) -> tuple[bool, bool]:
+    """快速校验 GIF 文件头与动画属性，返回 (是否有效, 是否动图)"""
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return False, False
+        with path.open("rb") as f:
+            if f.read(6) not in (b"GIF87a", b"GIF89a"):
+                return False, False
+        with Image.open(path) as im:
+            if im.size[0] <= 0 or im.size[1] <= 0:
+                return False, False
+            try:
+                im.seek(1)
+                return True, True
+            except EOFError:
+                return True, False
+    except Exception:
+        return False, False
+
+
+def _has_alpha(frames: list[Image.Image]) -> bool:
     if not frames:
         return False
     step = max(1, len(frames) // 10)
-    for frame in frames[::step]:
-        if frame.mode == "RGBA" and frame.getchannel("A").getextrema()[0] < 250:
+    for f in frames[::step]:
+        if f.mode in ("RGBA", "LA", "PA") and f.getchannel("A").getextrema()[0] < 250:
             return True
     return False
 
 
-def _resize_frames(frames: list[Image.Image], max_dim: int) -> list[Image.Image]:
-    """按比例缩放帧列表，不超过 max_dim"""
-    w, h = frames[0].size
-    if max(w, h) <= max_dim:
-        return frames
-    ratio = min(max_dim / w, max_dim / h)
-    new_size = (max(1, int(round(w * ratio))), max(1, int(round(h * ratio))))
-    return [f.resize(new_size, Image.Resampling.LANCZOS) for f in frames]
+def _resample_indices(n: int, target: int) -> list[int]:
+    if target >= n or target <= 0:
+        return list(range(n))
+    return sorted({int(i * (n - 1) / max(1, target - 1)) for i in range(target)})
 
 
-def _resample_frames(
-    orig_frames: list[Image.Image],
-    orig_durations: list[int],
-    target_count: int,
-) -> tuple[list[Image.Image], list[int]]:
-    """
-    从原始帧序列均匀重采样至 target_count 帧，
-    将被跳过帧的时长累加到保留帧上，严格保持总时长与播放速度不变。
-    """
-    n = len(orig_frames)
-    if target_count >= n or target_count <= 0:
-        return list(orig_frames), list(orig_durations)
-
-    indices = sorted({int(i * (n - 1) / max(1, target_count - 1)) for i in range(target_count)})
-    # 确保最后一帧索引不越界且覆盖尾部时长
-    new_frames: list[Image.Image] = []
-    new_durations: list[int] = []
-    for k, idx in enumerate(indices):
-        next_idx = indices[k + 1] if k + 1 < len(indices) else n
-        dur_sum = sum(orig_durations[idx:next_idx])
-        new_frames.append(orig_frames[idx])
-        new_durations.append(max(20, dur_sum))
-
-    return new_frames, new_durations
+def _resample_durations(orig_durations: list[int], indices: list[int]) -> list[int]:
+    n = len(orig_durations)
+    return [
+        max(20, sum(orig_durations[idx : (indices[k + 1] if k + 1 < len(indices) else n)]))
+        for k, idx in enumerate(indices)
+    ]
 
 
-def _build_global_palette(
-    rgb_frames: list[Image.Image],
-    colors: int,
-) -> Image.Image:
-    """从多帧采样拼接马赛克生成全局共享调色板，消除帧间色偏闪烁"""
-    sample_count = min(12, len(rgb_frames))
+def _build_global_palette(rgb_frames: list[Image.Image], colors: int) -> Image.Image:
+    """从最多 8 帧 96x96 缩略马赛克用 FASTOCTREE 快速构建全局共享调色板"""
+    sample_count = min(8, len(rgb_frames))
     step = max(1, len(rgb_frames) // sample_count)
-    samples = rgb_frames[::step][:sample_count]
-
-    w, h = samples[0].size
-    mosaic = Image.new("RGB", (w * len(samples), h))
-    for i, frame in enumerate(samples):
-        mosaic.paste(frame, (i * w, 0))
-
-    return mosaic.quantize(
-        colors=colors,
-        method=Image.Quantize.MEDIANCUT,
-        dither=Image.Dither.NONE,
-    )
+    samples = [f.resize((96, 96), Image.Resampling.BILINEAR) for f in rgb_frames[::step][:sample_count]]
+    mosaic = Image.new("RGB", (96 * len(samples), 96))
+    for i, s in enumerate(samples):
+        mosaic.paste(s, (i * 96, 0))
+    return mosaic.quantize(colors=colors, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
 
 
-def _encode_gif(
+def _quantize_frames(
     frames: list[Image.Image],
-    durations: list[int],
-    out_path: Path,
     colors: int,
     has_alpha: bool,
     dither: Image.Dither,
-) -> int:
-    """将 RGBA 帧列表编码为优化的 GIF 文件，返回文件字节数"""
+) -> tuple[list[Image.Image], int | None]:
+    """一次量化全部帧；含透明通道时白底合成边缘并预留 1 个透明索引"""
     if not has_alpha:
-        rgb_frames = [f.convert("RGB") for f in frames]
-        palette_img = _build_global_palette(rgb_frames, colors)
-        p_frames = [f.quantize(palette=palette_img, dither=dither) for f in rgb_frames]
-        if len(p_frames) == 1:
-            p_frames[0].save(out_path, format="GIF", optimize=True)
-        else:
-            p_frames[0].save(
-                out_path,
-                format="GIF",
-                save_all=True,
-                append_images=p_frames[1:],
-                duration=durations,
-                loop=0,
-                disposal=1,
-                optimize=True,
-            )
-        return out_path.stat().st_size
+        rgb = [f.convert("RGB") for f in frames]
+        pal = _build_global_palette(rgb, colors)
+        return [f.quantize(palette=pal, dither=dither) for f in rgb], None
 
-    # 含透明背景：留出 1 个调色板索引作为透明色，半透明边缘先合成到白底避免黑边
-    palette_colors = max(2, min(255, colors - 1))
-    trans_idx = palette_colors
-
-    rgb_frames: list[Image.Image] = []
-    alphas: list[Image.Image] = []
+    trans_idx = max(2, min(255, colors - 1))
+    rgb, alphas = [], []
     for f in frames:
         alpha = f.getchannel("A")
         bg = Image.new("RGB", f.size, (255, 255, 255))
         bg.paste(f, mask=alpha)
-        rgb_frames.append(bg)
+        rgb.append(bg)
         alphas.append(alpha)
 
-    palette_img = _build_global_palette(rgb_frames, palette_colors)
-    raw_pal = list(palette_img.getpalette() or [])
-    if len(raw_pal) < 768:
-        raw_pal.extend([0] * (768 - len(raw_pal)))
+    pal = _build_global_palette(rgb, trans_idx)
+    raw_pal = list(pal.getpalette() or [])
+    raw_pal.extend([0] * max(0, 768 - len(raw_pal)))
     raw_pal[trans_idx * 3 : trans_idx * 3 + 3] = [255, 255, 255]
 
-    p_frames: list[Image.Image] = []
-    for rgb, alpha in zip(rgb_frames, alphas):
-        q = rgb.quantize(palette=palette_img, dither=dither)
+    out = []
+    for r, alpha in zip(rgb, alphas):
+        q = r.quantize(palette=pal, dither=dither)
         q.putpalette(raw_pal)
-        mask = alpha.point(lambda a: 255 if a < 128 else 0)
-        q.paste(trans_idx, mask=mask)
-        p_frames.append(q)
+        q.paste(trans_idx, mask=alpha.point(lambda a: 255 if a < 128 else 0))
+        out.append(q)
+    return out, trans_idx
 
+
+def _save_gif_bytes(
+    p_frames: list[Image.Image],
+    durations: list[int],
+    trans_idx: int | None,
+) -> bytes:
+    buf = io.BytesIO()
+    opts: dict = {"format": "GIF", "optimize": True}
+    if trans_idx is not None:
+        opts["transparency"] = trans_idx
     if len(p_frames) == 1:
-        p_frames[0].save(
-            out_path,
-            format="GIF",
-            transparency=trans_idx,
-            optimize=True,
-        )
+        p_frames[0].save(buf, **opts)
     else:
         p_frames[0].save(
-            out_path,
-            format="GIF",
+            buf,
             save_all=True,
             append_images=p_frames[1:],
             duration=durations,
             loop=0,
-            disposal=2,
-            transparency=trans_idx,
-            optimize=True,
+            disposal=2 if trans_idx is not None else 1,
+            **opts,
         )
-    return out_path.stat().st_size
+    return buf.getvalue()
 
 
-def _extract_animated_frames(img: Image.Image) -> tuple[list[Image.Image], list[int]]:
-    """提取动图所有 RGBA 帧和安全的帧间隔(ms)"""
+def _resize_frames(frames: list[Image.Image], max_dim: int, method=Image.Resampling.BILINEAR) -> list[Image.Image]:
+    w, h = frames[0].size
+    if max(w, h) <= max_dim:
+        return frames
+    ratio = max_dim / max(w, h)
+    new_size = (max(1, round(w * ratio)), max(1, round(h * ratio)))
+    return [f.resize(new_size, method) for f in frames]
+
+
+def _convert_static(img: Image.Image, out_path: Path, max_size: int, max_dim: int) -> int:
+    rgba = img.convert("RGBA")
+    static_dim = min(max(max_dim, 320), 400)
+    rgba = _resize_frames([rgba], static_dim, Image.Resampling.LANCZOS)[0]
+    has_alpha = _has_alpha([rgba])
+
+    for colors, dither in ((256, Image.Dither.FLOYDSTEINBERG), (128, Image.Dither.NONE)):
+        pf, ti = _quantize_frames([rgba], colors, has_alpha, dither)
+        data = _save_gif_bytes(pf, [100], ti)
+        if len(data) <= max_size:
+            config.atomic_write(out_path, data)
+            return len(data)
+
+    cur = rgba
+    while len(data) > max_size and min(cur.size) > 120:
+        cur = cur.resize((max(64, int(cur.width * 0.85)), max(64, int(cur.height * 0.85))), Image.Resampling.LANCZOS)
+        pf, ti = _quantize_frames([cur], 128, has_alpha, Image.Dither.NONE)
+        data = _save_gif_bytes(pf, [100], ti)
+
+    config.atomic_write(out_path, data)
+    return len(data)
+
+
+def _jump_resample_save(
+    p_frames: list[Image.Image],
+    durations: list[int],
+    trans_idx: int | None,
+    cur_size: int,
+    max_size: int,
+    min_keep: int,
+    max_tries: int = 4,
+) -> bytes:
+    """复用已量化帧，按体积比预测目标帧数，避免重复量化与盲目线性试探"""
+    n = len(p_frames)
+    cur_n = n
+    data = b""
+    for _ in range(max_tries):
+        if cur_n <= min_keep:
+            break
+        target = max(min_keep, int(cur_n * (max_size / max(1, cur_size)) * 0.93))
+        if target >= cur_n:
+            target = max(min_keep, cur_n - 1)
+        idxs = _resample_indices(n, target)
+        data = _save_gif_bytes([p_frames[i] for i in idxs], _resample_durations(durations, idxs), trans_idx)
+        if len(data) <= max_size:
+            return data
+        cur_n, cur_size = len(idxs), len(data)
+    return data
+
+
+def _convert_animated(img: Image.Image, out_path: Path, max_size: int, max_dim: int) -> tuple[bool, int]:
     frames: list[Image.Image] = []
     durations: list[int] = []
     for frame in ImageSequence.Iterator(img):
         frames.append(frame.convert("RGBA"))
         raw_dur = frame.info.get("duration", img.info.get("duration", 0))
-        if not isinstance(raw_dur, (int, float)) or raw_dur <= 0:
-            dur = 80
-        else:
-            dur = max(int(raw_dur), 20)
-        durations.append(dur)
-    return frames, durations
+        durations.append(max(int(raw_dur), 20) if isinstance(raw_dur, (int, float)) and raw_dur > 0 else 80)
 
-
-def _convert_static(
-    img: Image.Image,
-    stem: str,
-    out_dir: Path,
-    max_size: int,
-    max_dim: int,
-) -> Path:
-    """将静态表情转换为高清透明/不透明单帧 GIF，确保电脑版微信右键可直接「添加到表情」"""
-    static_dim = min(max(max_dim, 320), 400)
-    rgba = img.convert("RGBA")
-    w, h = rgba.size
-    if max(w, h) > static_dim:
-        ratio = min(static_dim / w, static_dim / h)
-        rgba = rgba.resize(
-            (max(1, int(round(w * ratio))), max(1, int(round(h * ratio)))),
-            Image.Resampling.LANCZOS,
-        )
-
-    has_alpha = _has_meaningful_alpha(img)
-    out_path = out_dir / f"wx_{stem}.gif"
-
-    size = _encode_gif([rgba], [100], out_path, 256, has_alpha, Image.Dither.FLOYDSTEINBERG)
-    if size <= max_size:
-        return out_path
-
-    size = _encode_gif([rgba], [100], out_path, 128, has_alpha, Image.Dither.NONE)
-    if size <= max_size:
-        return out_path
-
-    cur = rgba
-    while size > max_size and min(cur.size) > 120:
-        nw, nh = max(64, int(cur.width * 0.85)), max(64, int(cur.height * 0.85))
-        cur = cur.resize((nw, nh), Image.Resampling.LANCZOS)
-        size = _encode_gif([cur], [100], out_path, 128, has_alpha, Image.Dither.NONE)
-    return out_path
-
-
-def _convert_animated(
-    img: Image.Image,
-    stem: str,
-    out_dir: Path,
-    max_size: int,
-    max_dim: int,
-) -> Path:
-    """将动图按渐进策略压缩为高帧率清晰 GIF"""
-    out_path = out_dir / f"wx_{stem}.gif"
-    orig_frames, orig_durations = _extract_animated_frames(img)
-    if not orig_frames:
+    if not frames:
         raise ValueError("未提取到任何有效帧")
+    if len(frames) == 1:
+        return False, _convert_static(frames[0], out_path, max_size, max_dim)
 
-    if len(orig_frames) == 1:
-        return _convert_static(orig_frames[0], stem, out_dir, max_size, max_dim)
+    if len(frames) > MAX_INITIAL_FRAMES:
+        idxs = _resample_indices(len(frames), MAX_INITIAL_FRAMES)
+        frames = [frames[i] for i in idxs]
+        durations = _resample_durations(durations, idxs)
 
-    has_alpha = _frames_have_alpha(orig_frames)
-    orig_max = max(orig_frames[0].size)
+    has_alpha = _has_alpha(frames)
+    w0, h0 = frames[0].size
+    orig_max = max(w0, h0)
+    n = len(frames)
+    scale = min(1.0, max_dim / orig_max)
+    est_bytes = n * (w0 * scale) * (h0 * scale) * 0.25
 
-    # 帧数极多（>80）先均匀压到 80 帧，避免微信解码卡顿或超限
-    if len(orig_frames) > MAX_INITIAL_FRAMES:
-        base_frames, base_durations = _resample_frames(
-            orig_frames, orig_durations, MAX_INITIAL_FRAMES
-        )
+    if n <= 15 and est_bytes < max_size * 0.7:
+        stages = [
+            (max_dim, 256, Image.Dither.FLOYDSTEINBERG),
+            (max_dim, 128, Image.Dither.NONE),
+            (min(max_dim, 260), 128, Image.Dither.NONE),
+        ]
+    elif est_bytes < max_size * 1.4:
+        stages = [(max_dim, 128, Image.Dither.NONE), (min(max_dim, 260), 128, Image.Dither.NONE)]
     else:
-        base_frames, base_durations = orig_frames, orig_durations
+        stages = [(min(max_dim, 240), 96, Image.Dither.NONE)]
 
-    n_base = len(base_frames)
+    # 追加降维兜底档位（去重确保同一 (dim, colors, dither) 只编码一次）
+    for fb in ((min(max_dim, 240), 96, Image.Dither.NONE), (min(max_dim, 200), 64, Image.Dither.NONE), (min(max_dim, 160), 32, Image.Dither.NONE)):
+        if fb not in stages:
+            stages.append(fb)
+
     resized_cache: dict[int, list[Image.Image]] = {}
+    tried: set[tuple[int, int, Image.Dither]] = set()
+    best_data = b""
 
-    def get_resized(target_dim: int) -> list[Image.Image]:
-        dim = min(orig_max, target_dim)
-        if dim not in resized_cache:
-            resized_cache[dim] = _resize_frames(base_frames, dim)
-        return resized_cache[dim]
+    for dim, colors, dither in stages:
+        eff_dim = min(orig_max, dim)
+        key = (eff_dim, colors, dither)
+        if key in tried:
+            continue
+        tried.add(key)
 
-    # 1~3 阶段：保完整帧率，优先调色板与尺寸
-    full_fps_stages = [
-        (max_dim, 256, Image.Dither.FLOYDSTEINBERG),
-        (max_dim, 128, Image.Dither.NONE),
-        (min(max_dim, 260), 128, Image.Dither.NONE),
-    ]
-    for dim, colors, dither in full_fps_stages:
-        frames = get_resized(dim)
-        size = _encode_gif(frames, base_durations, out_path, colors, has_alpha, dither)
-        if size <= max_size:
-            return out_path
+        if eff_dim not in resized_cache:
+            resized_cache[eff_dim] = _resize_frames(frames, eff_dim)
+        pf, ti = _quantize_frames(resized_cache[eff_dim], colors, has_alpha, dither)
+        data = _save_gif_bytes(pf, durations, ti)
+        best_data = data
+        if len(data) <= max_size:
+            config.atomic_write(out_path, data)
+            return True, len(data)
 
-    # 4~5 阶段：始终基于 base_frames 按比例温和抽帧（绝不叠乘抽帧）
-    min_keep = min(n_base, 8)
-    tried_counts: set[int] = set()
-    resample_configs = [
-        (min(max_dim, 240), 96, [0.75, 0.60, 0.50, 0.40, 0.30]),
-        (min(max_dim, 200), 64, [0.50, 0.35, 0.25]),
-    ]
-    for dim, colors, ratios in resample_configs:
-        r_frames = get_resized(dim)
-        for ratio in ratios:
-            target = max(min_keep, int(round(n_base * ratio)))
-            if target >= n_base:
-                continue
-            key = (dim, colors, target)
-            if key in tried_counts:
-                continue
-            tried_counts.add(key)
-            sub_frames, sub_durs = _resample_frames(r_frames, base_durations, target)
-            size = _encode_gif(sub_frames, sub_durs, out_path, colors, has_alpha, Image.Dither.NONE)
-            if size <= max_size:
-                return out_path
+        if dim <= 240 or (len(data) > max_size * 1.4 and colors <= 96):
+            min_keep = min(n, 4 if colors <= 32 else 8)
+            jumped = _jump_resample_save(pf, durations, ti, len(data), max_size, min_keep)
+            if jumped:
+                best_data = jumped
+                if len(jumped) <= max_size:
+                    config.atomic_write(out_path, jumped)
+                    return True, len(jumped)
 
-    # 兜底压缩
-    fallback_dim = min(orig_max, 160)
-    fallback_target = max(min(n_base, 4), int(round(n_base * 0.2)))
-    sub_frames, sub_durs = _resample_frames(
-        get_resized(fallback_dim), base_durations, fallback_target
-    )
-    _encode_gif(sub_frames, sub_durs, out_path, 32, has_alpha, Image.Dither.NONE)
-    return out_path
-
-
-def _find_cached_output(stem: str, out_dir: Path, max_size: int) -> Path | None:
-    """检查目标目录是否已有符合体积限制的 GIF 转换产物"""
-    candidate = out_dir / f"wx_{stem}.gif"
-    if candidate.exists() and 0 < candidate.stat().st_size <= max_size:
-        return candidate
-    return None
-
-
-def _validate_image(path: Path) -> bool:
-    """校验生成图片可正常打开且非空"""
-    if not path.exists() or path.stat().st_size == 0:
-        return False
-    try:
-        with Image.open(path) as im:
-            im.load()
-            return im.size[0] > 0 and im.size[1] > 0
-    except Exception:
-        return False
+    config.atomic_write(out_path, best_data)
+    return True, len(best_data)
 
 
 def convert_for_wechat(
@@ -336,40 +288,52 @@ def convert_for_wechat(
     max_dim: int = DEFAULT_MAX_DIM,
     force: bool = False,
 ) -> tuple[Path | None, dict]:
-    """
-    将单个表情包转换为微信兼容格式。
-    返回 (输出路径或 None, 元信息字典)。
-    """
+    """将单个表情包转换为微信兼容 GIF，返回 (输出路径或 None, 元信息)"""
     out_dir = output_dir or config.CONVERTED_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = path.stem
+    clean_stem = path.stem.removeprefix("wx_")
+    out_path = out_dir / f"wx_{clean_stem}.gif"
 
-    if not force:
-        cached = _find_cached_output(stem, out_dir, max_size)
-        if cached and _validate_image(cached):
-            is_anim = cached.suffix.lower() == ".gif"
-            return cached, {
+    if not force and out_path.exists() and 0 < out_path.stat().st_size <= max_size:
+        valid, is_anim = _probe_gif_cached(out_path)
+        if valid:
+            return out_path, {
                 "cached": True,
                 "animated": is_anim,
-                "size": cached.stat().st_size,
+                "size": out_path.stat().st_size,
                 "oversized": False,
             }
 
     try:
+        src_size = path.stat().st_size
         with Image.open(path) as img:
             n_frames = getattr(img, "n_frames", 1)
+            # 合规 GIF 零编码直通
+            if (
+                img.format == "GIF"
+                and 0 < src_size <= max_size
+                and max(img.size) <= max_dim
+                and n_frames <= MAX_INITIAL_FRAMES
+            ):
+                if path.resolve() != out_path.resolve():
+                    _atomic_copy(path, out_path)
+                return out_path, {
+                    "cached": False,
+                    "animated": n_frames > 1,
+                    "size": out_path.stat().st_size,
+                    "oversized": False,
+                }
+
             if n_frames > 1:
-                out_path = _convert_animated(img, stem, out_dir, max_size, max_dim)
-                is_anim = out_path.suffix.lower() == ".gif"
+                is_anim, size = _convert_animated(img, out_path, max_size, max_dim)
             else:
-                out_path = _convert_static(img, stem, out_dir, max_size, max_dim)
+                size = _convert_static(img, out_path, max_size, max_dim)
                 is_anim = False
 
-        if not _validate_image(out_path):
+        valid, _ = _probe_gif_cached(out_path)
+        if not valid:
             logger.error(f"输出校验失败: {path.name}")
             return None, {"error": "output validation failed"}
-
-        size = out_path.stat().st_size
         return out_path, {
             "cached": False,
             "animated": is_anim,
@@ -378,7 +342,7 @@ def convert_for_wechat(
         }
     except Exception as e:
         logger.error(f"转换失败 {path.name}: {e}")
-        return None, {"error": str(e)}
+        return None, {"error": f"{type(e).__name__}: {e}"}
 
 
 def batch_convert(
@@ -387,91 +351,65 @@ def batch_convert(
     max_size: int = DEFAULT_MAX_SIZE,
     max_dim: int = DEFAULT_MAX_DIM,
     force: bool = False,
-    max_workers: int = 4,
+    max_workers: int | None = None,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[str], None] | None = None,
     on_progress_pct: Callable[[int, int], None] | None = None,
 ) -> tuple[list[Path], dict]:
-    """
-    并发批量转换表情包，返回 (转换成功路径列表, 统计信息)。
-    """
+    """并发批量转换表情包，返回 (成功路径列表, 统计信息)"""
     emit = on_progress or (lambda msg: logger.info(msg))
     out_dir = output_dir or config.CONVERTED_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
+    workers = max_workers or min(8, os.cpu_count() or 4)
 
-    # 过滤无效路径并跳过已经是 wx_ 开头的输出文件（防止二次套娃）
-    valid_paths = [
-        p for p in paths
-        if p.exists() and p.stat().st_size > 0 and not p.name.startswith("wx_")
-    ]
-    if not valid_paths:
-        valid_paths = [p for p in paths if p.exists() and p.stat().st_size > 0]
-
+    valid_paths = [p for p in paths if p.exists() and p.stat().st_size > 0]
     total = len(valid_paths)
-    results_by_idx: dict[int, Path] = {}
+    results: dict[int, Path] = {}
     stats = {
-        "total": total,
-        "success": 0,
-        "failed": 0,
-        "oversized": 0,
-        "static_count": 0,
-        "animated_count": 0,
-        "cancelled": False,
+        "total": total, "success": 0, "failed": 0, "oversized": 0,
+        "static_count": 0, "animated_count": 0, "cancelled": False,
     }
-
     if total == 0:
         return [], stats
 
-    def _convert_task(p: Path):
+    def _task(p: Path):
         if cancel_event and cancel_event.is_set():
             return None, {"cancelled": True}
         return convert_for_wechat(p, out_dir, max_size, max_dim, force)
 
     completed = 0
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        future_map = {
-            pool.submit(_convert_task, p): idx
-            for idx, p in enumerate(valid_paths)
-        }
-        for future in as_completed(future_map):
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(_task, p): idx for idx, p in enumerate(valid_paths)}
+        for fut in as_completed(futures):
             if cancel_event and cancel_event.is_set():
                 stats["cancelled"] = True
-                for pending_f in future_map:
-                    pending_f.cancel()
+                for f in futures:
+                    f.cancel()
                 break
-
-            idx = future_map[future]
-            src_path = valid_paths[idx]
+            idx = futures[fut]
             completed += 1
             try:
-                out_path, meta = future.result()
+                out_path, meta = fut.result()
             except Exception as e:
-                out_path, meta = None, {"error": str(e)}
-
+                out_path, meta = None, {"error": f"{type(e).__name__}: {e}"}
             if meta.get("cancelled"):
                 stats["cancelled"] = True
                 break
-
             if out_path is not None:
-                results_by_idx[idx] = out_path
+                results[idx] = out_path
                 stats["success"] += 1
-                if meta.get("animated"):
-                    stats["animated_count"] += 1
-                else:
-                    stats["static_count"] += 1
+                stats["animated_count" if meta.get("animated") else "static_count"] += 1
                 if meta.get("oversized"):
                     stats["oversized"] += 1
-                kb = meta.get("size", 0) // 1024
                 tag = "缓存" if meta.get("cached") else "转换"
-                emit(f"[{completed}/{total}] {tag}: {out_path.name} ({kb}KB)")
+                emit(f"[{completed}/{total}] {tag}: {out_path.name} ({meta.get('size', 0) // 1024}KB)")
             else:
                 stats["failed"] += 1
-                emit(f"[{completed}/{total}] 失败: {src_path.name} ({meta.get('error', '未知错误')})")
-
+                emit(f"[{completed}/{total}] 失败: {valid_paths[idx].name} ({meta.get('error', '未知错误')})")
             if on_progress_pct:
                 on_progress_pct(completed, total)
 
-    ordered_paths = [results_by_idx[i] for i in sorted(results_by_idx)]
+    ordered = [results[i] for i in sorted(results)]
     if stats["cancelled"]:
         emit(f"转换已停止（已完成 {stats['success']}/{total}）")
     else:
@@ -480,4 +418,4 @@ def batch_convert(
             f"(动图 {stats['animated_count']}, 静图 {stats['static_count']}, "
             f"失败 {stats['failed']}, 超限 {stats['oversized']})"
         )
-    return ordered_paths, stats
+    return ordered, stats

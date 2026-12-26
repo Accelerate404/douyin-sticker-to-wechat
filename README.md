@@ -19,7 +19,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-> 仅依赖本机已安装的 Microsoft Edge 浏览器，无需额外执行 `playwright install chromium`。
+> 仅依赖本机已安装的 Microsoft Edge 浏览器和 `httpx` / `Pillow`，无需 Playwright 或额外下载浏览器内核。
 
 ### 自行打包 EXE
 
@@ -106,12 +106,12 @@ python build.py
 
 ## 工作原理
 
-1. **纯净独立 Edge 抓取**：通过 Playwright CDP 连接独立配置目录（`edge_profile/`），结合网络 JSON 拦截与表情面板二维网格 DOM 识别，收集页面上已加载的表情（面板需先手动滑到底），未打开表情面板时主动弹窗拦截，绝不误抓视频封面；同一面板多轮提取时复用已标记的面板元素，跳过全页扫描。
-2. **统一输出高兼容透明 GIF**：
-   - 依据文件魔数识别真实图片格式
-   - 静态图与动图统一转为透明/高清 **GIF**（全局共享调色板 + 保持总时长的渐进压缩阶梯），确保电脑版微信右键均支持「添加到表情」
+1. **纯标准库直连 Edge CDP 抓取**：零 Playwright 依赖，通过轻量 WebSocket 客户端直连独立配置目录（`edge_profile/`，动态空闲端口、代理隔离 `trust_env=False`），结合网络 JSON 响应拦截（原图与预览图分离保留真实签名 URL）与二维网格结构化 DOM 检测收集已加载表情；统一并发重试下载并预生成 64×64 缩略图，由虚拟化 `Canvas` 网格秒级渲染。
+2. **高速统一透明 GIF 转换**：
+   - 魔数快速校验缓存，合规 GIF 零编码直通
+   - `FASTOCTREE` 缩略马赛克全局调色板 + 单次量化 + 预测抽帧直跳，全部探测编码在内存完成并原子落盘
    - 支持 **高清模式 (≤950KB, 推荐)** 与 **兼容模式 (≤500KB)**
-3. **纯 Win32 API 电脑微信直发**：通过 `ctypes` 直接调用 Windows `CF_HDROP` 剪贴板与窗口聚焦接口发送文件，零外部系统工具依赖，也无需手机连接或开启权限。
+3. **纯 Win32 API 电脑微信直发**：进程名锁定 `WeChat.exe` / `Weixin.exe`，每次粘贴与发送前双重校验前台窗口句柄（失焦立即中止），并使用 64 位安全 `SendInput` 原子按键配合 `CF_HDROP` 剪贴板直发。
 
 ## 目录结构
 
@@ -124,7 +124,7 @@ python build.py
 ├── tests/test_core.py            # 核心逻辑自动化单元测试
 ├── build.py                      # PyInstaller 一键打包脚本
 ├── .github/workflows/release.yml # GitHub Actions 自动打包发布工作流
-├── requirements.txt              # Python 依赖（playwright, httpx, Pillow）
+├── requirements.txt              # Python 依赖（httpx, Pillow）
 ├── LICENSE                       # MITNC-1.0 许可证（MIT + NO CLAUDE）
 ├── downloaded_stickers/          # 下载的原始表情包（运行时生成）
 ├── preview_cache/                # 候选表情预览图缓存（运行时生成）

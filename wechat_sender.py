@@ -1,10 +1,12 @@
 """
-电脑版微信自动发送模块（纯 Windows API ctypes 实现，零额外依赖）
-无需连接手机、无需手机权限，直接将转换好的 GIF 表情包粘贴发送到电脑版微信聊天窗口
-用户在聊天窗口中右键表情即可「添加到表情」（支持停止按钮和 ESC 键随时中断）
+电脑版微信自动发送模块（纯 Win32 API ctypes 实现，零额外依赖）
+- 进程名校验锁定 WeChat.exe / Weixin.exe，杜绝误匹配浏览器或文件夹
+- 粘贴/回车前双重校验前台句柄，失焦立即安全中止
+- 64 位安全 SendInput 原子按键，异常时确保释放 Ctrl
 """
 import ctypes
 import logging
+import os
 import struct
 import threading
 import time
@@ -16,55 +18,77 @@ import config
 
 logger = logging.getLogger(__name__)
 
-# Win32 常量
 CF_HDROP = 15
 GMEM_MOVEABLE = 0x0002
 SW_RESTORE = 9
-VK_CONTROL = 0x11
-VK_V = 0x56
-VK_RETURN = 0x0D
-VK_ESCAPE = 0x1B
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
+VK_CONTROL, VK_V, VK_RETURN, VK_ESCAPE = 0x11, 0x56, 0x0D, 0x1B
+WECHAT_PROCS = {"wechat.exe", "weixin.exe"}
+WECHAT_CLASSES = {"WeChatMainWndForPC", "Qt51514QWindowIcon", "mmui::MainWindow"}
+
+ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG), ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD), ("wParamH", wintypes.WORD)]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_UNION)]
+
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-# 显式声明 64 位安全的 Win32 函数签名，防止指针截断
-kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
-kernel32.GlobalAlloc.restype = ctypes.c_void_p
-kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
-kernel32.GlobalLock.restype = ctypes.c_void_p
-kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-kernel32.GlobalUnlock.restype = wintypes.BOOL
-kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
-kernel32.GlobalFree.restype = ctypes.c_void_p
-
-user32.OpenClipboard.argtypes = [wintypes.HWND]
-user32.OpenClipboard.restype = wintypes.BOOL
-user32.EmptyClipboard.argtypes = []
-user32.EmptyClipboard.restype = wintypes.BOOL
-user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
-user32.SetClipboardData.restype = ctypes.c_void_p
-user32.CloseClipboard.argtypes = []
-user32.CloseClipboard.restype = wintypes.BOOL
-
-user32.IsWindowVisible.argtypes = [wintypes.HWND]
-user32.IsWindowVisible.restype = wintypes.BOOL
-user32.IsIconic.argtypes = [wintypes.HWND]
-user32.IsIconic.restype = wintypes.BOOL
-user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-user32.ShowWindow.restype = wintypes.BOOL
-user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-user32.SetForegroundWindow.restype = wintypes.BOOL
-user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-user32.GetWindowTextLengthW.restype = ctypes.c_int
-user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-user32.GetWindowTextW.restype = ctypes.c_int
-user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-user32.GetClassNameW.restype = ctypes.c_int
-user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
-user32.GetAsyncKeyState.restype = ctypes.c_short
-user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
+_WIN32_SIGS = (
+    (kernel32, "GlobalAlloc", [wintypes.UINT, ctypes.c_size_t], ctypes.c_void_p),
+    (kernel32, "GlobalLock", [ctypes.c_void_p], ctypes.c_void_p),
+    (kernel32, "GlobalUnlock", [ctypes.c_void_p], wintypes.BOOL),
+    (kernel32, "GlobalFree", [ctypes.c_void_p], ctypes.c_void_p),
+    (kernel32, "OpenProcess", [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
+    (kernel32, "CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
+    (kernel32, "QueryFullProcessImageNameW", [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
+    (user32, "OpenClipboard", [wintypes.HWND], wintypes.BOOL),
+    (user32, "EmptyClipboard", [], wintypes.BOOL),
+    (user32, "SetClipboardData", [wintypes.UINT, ctypes.c_void_p], ctypes.c_void_p),
+    (user32, "CloseClipboard", [], wintypes.BOOL),
+    (user32, "IsWindowVisible", [wintypes.HWND], wintypes.BOOL),
+    (user32, "IsIconic", [wintypes.HWND], wintypes.BOOL),
+    (user32, "ShowWindow", [wintypes.HWND, ctypes.c_int], wintypes.BOOL),
+    (user32, "SetForegroundWindow", [wintypes.HWND], wintypes.BOOL),
+    (user32, "GetForegroundWindow", [], wintypes.HWND),
+    (user32, "GetWindowThreadProcessId", [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
+    (user32, "GetWindowTextLengthW", [wintypes.HWND], ctypes.c_int),
+    (user32, "GetWindowTextW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+    (user32, "GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+    (user32, "GetAsyncKeyState", [ctypes.c_int], ctypes.c_short),
+    (user32, "SendInput", [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int], wintypes.UINT),
+)
+for _lib, _name, _args, _res in _WIN32_SIGS:
+    _fn = getattr(_lib, _name)
+    _fn.argtypes, _fn.restype = _args, _res
 
 
 def _get_window_text(hwnd: int) -> str:
@@ -82,58 +106,69 @@ def _get_class_name(hwnd: int) -> str:
     return buf.value
 
 
-def find_wechat_window(exclude_title: str = "抖音表情包") -> int | None:
-    """查找可见的电脑版微信主窗口句柄"""
-    candidates_exact: list[int] = []
-    candidates_fuzzy: list[int] = []
+def _get_process_basename(hwnd: int) -> str:
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return ""
+    h_proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not h_proc:
+        return ""
+    try:
+        size = wintypes.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if kernel32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value).lower()
+        return ""
+    finally:
+        kernel32.CloseHandle(h_proc)
 
+
+def find_wechat_window() -> int | None:
+    """查找进程名为 WeChat.exe / Weixin.exe 的可见微信主窗口"""
+    exact: list[int] = []
+    fallback: list[int] = []
     ENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def _callback(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd):
+        if not user32.IsWindowVisible(hwnd) or not _get_window_text(hwnd):
             return True
-        title = _get_window_text(hwnd)
-        if not title or (exclude_title and exclude_title in title):
+        if _get_process_basename(hwnd) not in WECHAT_PROCS:
             return True
-        cls = _get_class_name(hwnd)
-        if cls in ("WeChatMainWndForPC", "Qt51514QWindowIcon") and ("微信" in title or "WeChat" in title):
-            candidates_exact.append(hwnd)
-        elif title == "微信" or title == "WeChat" or "微信" in title or "WeChat" in title:
-            candidates_fuzzy.append(hwnd)
+        (exact if _get_class_name(hwnd) in WECHAT_CLASSES else fallback).append(hwnd)
         return True
 
     user32.EnumWindows(ENUMPROC(_callback), 0)
-    if candidates_exact:
-        return candidates_exact[0]
-    return candidates_fuzzy[0] if candidates_fuzzy else None
+    return exact[0] if exact else (fallback[0] if fallback else None)
 
 
 def focus_wechat_window(hwnd: int) -> bool:
-    """还原并置顶激活电脑版微信窗口"""
+    """还原并置顶微信窗口，返回其是否真实处于前台"""
     try:
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
-            time.sleep(0.2)
-        return bool(user32.SetForegroundWindow(hwnd))
+            time.sleep(0.15)
+        user32.SetForegroundWindow(hwnd)
+        if user32.GetForegroundWindow() == hwnd:
+            return True
+        time.sleep(0.05)
+        user32.SetForegroundWindow(hwnd)
+        return user32.GetForegroundWindow() == hwnd
     except Exception:
         return False
 
 
 def _build_hdrop_bytes(file_path: Path) -> bytes:
-    """构造 Win32 CF_HDROP (DROPFILES + UTF-16LE 双空字符结尾路径) 内存字节"""
-    resolved = str(file_path.resolve())
     header = struct.pack("<IiiII", 20, 0, 0, 0, 1)
-    payload = resolved.encode("utf-16-le") + b"\x00\x00\x00\x00"
-    return header + payload
+    return header + str(file_path.resolve()).encode("utf-16-le") + b"\x00\x00\x00\x00"
 
 
 def copy_file_to_clipboard(file_path: Path) -> None:
-    """通过 Win32 CF_HDROP 将本地文件写入系统剪贴板（完整保留 GIF 动画）"""
+    """通过 CF_HDROP 将本地 GIF 文件写入系统剪贴板"""
     data = _build_hdrop_bytes(file_path)
     h_global = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
     if not h_global:
         raise RuntimeError("GlobalAlloc 分配剪贴板内存失败")
-
     ptr = kernel32.GlobalLock(h_global)
     if not ptr:
         kernel32.GlobalFree(h_global)
@@ -143,14 +178,11 @@ def copy_file_to_clipboard(file_path: Path) -> None:
     finally:
         kernel32.GlobalUnlock(h_global)
 
-    opened = False
     for _ in range(5):
         if user32.OpenClipboard(None):
-            opened = True
             break
-        time.sleep(0.05)
-
-    if not opened:
+        time.sleep(0.04)
+    else:
         kernel32.GlobalFree(h_global)
         raise RuntimeError("无法打开系统剪贴板（可能正被其他程序占用）")
 
@@ -163,20 +195,34 @@ def copy_file_to_clipboard(file_path: Path) -> None:
         user32.CloseClipboard()
 
 
+def _send_keys(events: list[tuple[int, int]]) -> None:
+    arr = (INPUT * len(events))()
+    for i, (vk, flags) in enumerate(events):
+        arr[i].type = INPUT_KEYBOARD
+        arr[i].u.ki = KEYBDINPUT(vk, 0, flags, 0, 0)
+    sent = user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+    if sent != len(events):
+        raise RuntimeError(f"SendInput 发送按键不完整 ({sent}/{len(events)})")
+
+
 def _press_ctrl_v() -> None:
-    user32.keybd_event(VK_CONTROL, 0, 0, 0)
-    time.sleep(0.04)
-    user32.keybd_event(VK_V, 0, 0, 0)
-    time.sleep(0.04)
-    user32.keybd_event(VK_V, 0, KEYEVENTF_KEYUP, 0)
-    time.sleep(0.04)
-    user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+    try:
+        _send_keys([
+            (VK_CONTROL, 0),
+            (VK_V, 0),
+            (VK_V, KEYEVENTF_KEYUP),
+            (VK_CONTROL, KEYEVENTF_KEYUP),
+        ])
+    except BaseException:
+        try:
+            _send_keys([(VK_CONTROL, KEYEVENTF_KEYUP)])
+        except Exception:
+            pass
+        raise
 
 
 def _press_enter() -> None:
-    user32.keybd_event(VK_RETURN, 0, 0, 0)
-    time.sleep(0.04)
-    user32.keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, 0)
+    _send_keys([(VK_RETURN, 0), (VK_RETURN, KEYEVENTF_KEYUP)])
 
 
 def _is_esc_pressed() -> bool:
@@ -184,7 +230,6 @@ def _is_esc_pressed() -> bool:
 
 
 def _sleep_interruptible(seconds: float, cancel_event: threading.Event | None) -> bool:
-    """可随时被取消事件或 ESC 键中断的等待，返回 True 表示被中断"""
     end = time.monotonic() + max(0.0, seconds)
     while time.monotonic() < end:
         if (cancel_event and cancel_event.is_set()) or _is_esc_pressed():
@@ -202,10 +247,7 @@ def send_stickers_to_wechat(
     on_countdown: Callable[[int], None] | None = None,
     on_sent: Callable[[Path], None] | None = None,
 ) -> int:
-    """
-    依次将转换后的表情包粘贴发送到当前打开的电脑版微信聊天窗口。
-    返回成功发送数量。
-    """
+    """依次将转换后的表情包粘贴发送到电脑版微信聊天窗口，返回成功数量"""
     emit = on_progress or (lambda msg: logger.info(msg))
     valid_paths = [p for p in paths if p.exists() and p.stat().st_size > 0]
     if not valid_paths:
@@ -214,13 +256,11 @@ def send_stickers_to_wechat(
 
     hwnd = find_wechat_window()
     if not hwnd:
-        raise RuntimeError(
-            "未找到电脑版微信窗口！请先打开电脑微信，并进入「文件传输助手」或任意聊天窗口。"
-        )
+        raise RuntimeError("未找到电脑版微信窗口！请先打开电脑微信并进入目标聊天窗口。")
 
     focus_wechat_window(hwnd)
     emit("已聚焦电脑版微信，请确认当前停在目标聊天窗口（推荐「文件传输助手」）")
-    emit("提示：发送期间可随时点击「停止」按钮或按键盘 ESC 键立即中断")
+    emit("提示：发送期间可随时点击「停止」按钮或按 ESC 键立即中断")
 
     for remaining in (3, 2, 1):
         if on_countdown:
@@ -232,22 +272,42 @@ def send_stickers_to_wechat(
 
     total = len(valid_paths)
     sent_count = 0
+    stopped = False
+
+    def _check_focus() -> bool:
+        if user32.GetForegroundWindow() != hwnd:
+            emit("微信窗口失去焦点，已安全中止发送，避免误发到其他窗口")
+            return False
+        return True
 
     for idx, path in enumerate(valid_paths, start=1):
         if (cancel_event and cancel_event.is_set()) or _is_esc_pressed():
             emit(f"发送已停止（已发送 {sent_count}/{total}）")
+            stopped = True
             break
 
-        focus_wechat_window(hwnd)
+        if not focus_wechat_window(hwnd):
+            emit("微信窗口失去焦点，已安全中止发送，避免误发到其他窗口")
+            stopped = True
+            break
+
         try:
             copy_file_to_clipboard(path)
-            if _sleep_interruptible(0.2, cancel_event):
+            if _sleep_interruptible(0.12, cancel_event):
                 emit(f"发送已停止（已发送 {sent_count}/{total}）")
+                stopped = True
+                break
+            if not _check_focus():
+                stopped = True
                 break
 
             _press_ctrl_v()
-            if _sleep_interruptible(0.35, cancel_event):
+            if _sleep_interruptible(0.25, cancel_event):
                 emit(f"发送已停止（已发送 {sent_count}/{total}）")
+                stopped = True
+                break
+            if not _check_focus():
+                stopped = True
                 break
 
             _press_enter()
@@ -263,9 +323,9 @@ def send_stickers_to_wechat(
 
         if idx < total and _sleep_interruptible(send_delay, cancel_event):
             emit(f"发送已停止（已发送 {sent_count}/{total}）")
+            stopped = True
             break
 
-    if not ((cancel_event and cancel_event.is_set()) or _is_esc_pressed()):
+    if not stopped:
         emit(f"发送完成: 共 {sent_count}/{total} 个表情包！请在电脑微信聊天窗口右键表情 →「添加到表情」")
-
     return sent_count
